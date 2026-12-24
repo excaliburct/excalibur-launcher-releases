@@ -1,0 +1,108 @@
+# Installs a released launcher on real machines, opens it and takes a picture.
+name: Try a release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release to install
+        required: true
+      becomes:
+        description: The version it has to update itself to, or empty
+        default: ""
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+      BECOMES: ${{ inputs.becomes }}
+    steps:
+      - name: Install, open, look, update, remove
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory pictures | Out-Null
+          gh release download $env:TAG -R $env:GITHUB_REPOSITORY -p '*-Setup.exe' -p SHA256SUMS
+          $setup = Get-ChildItem *-Setup.exe
+          $want = (Select-String -Path SHA256SUMS -Pattern ([regex]::Escape($setup.Name))).Line.Split(' ')[0]
+          if ((Get-FileHash $setup.FullName).Hash -ne $want) { throw 'Wrong checksum' }
+          $p = Start-Process $setup.FullName -ArgumentList '/S' -PassThru -Wait
+          if ($p.ExitCode) { throw "Setup ended with $($p.ExitCode)" }
+          $exe = "$env:LOCALAPPDATA\Programs\Excalibur\Excalibur.exe"
+          if (!(Test-Path $exe)) { throw 'Setup installed nothing' }
+          'Installed.'
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          function Picture($name) {
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $i = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $i.Save("$pwd\pictures\$name.png")
+          }
+          function Windows { @(Get-Process Excalibur -ErrorAction SilentlyContinue | Where-Object MainWindowHandle -ne 0) }
+          try {
+            Start-Process $exe
+            Start-Sleep 25
+            Picture opened
+            if (!(Windows).Count) { throw 'No Excalibur window is open' }
+            "Window: $((Windows)[0].MainWindowTitle)"
+            if ($env:BECOMES) {
+              $done = $false
+              foreach ($n in 1..40) {
+                Start-Sleep 10
+                $w = Windows
+                if ($w.Count -and $w[0].Path -like "$env:LOCALAPPDATA\.excalibur\launcher\*") {
+                  $now = $w[0].MainModule.FileVersionInfo.ProductVersion
+                  if ($now -like "$env:BECOMES*") { "Updated itself to $now after about $($n * 10 + 25) seconds."; $done = $true; break }
+                }
+              }
+              Start-Sleep 12
+              Picture updated
+              if (!$done) { throw 'It did not update itself' }
+            }
+            Windows | ForEach-Object { [void]$_.CloseMainWindow() }
+            Start-Sleep 10
+            if (Get-Process Excalibur -ErrorAction SilentlyContinue) { throw 'It did not close' }
+            Start-Process "$(Split-Path $exe)\Uninstall.exe" -ArgumentList '/S' -Wait
+            Start-Sleep 10
+            if (Test-Path $exe) { throw 'It was not removed' }
+            'Closed and removed.'
+          } finally {
+            Get-ChildItem "$env:LOCALAPPDATA\.excalibur" -Recurse -Filter *.log -ErrorAction SilentlyContinue | ForEach-Object { "--- $($_.Name)"; Get-Content $_.FullName; Copy-Item $_.FullName pictures }
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: windows
+          path: pictures
+          retention-days: 7
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Install, open, look, remove
+        run: |
+          mkdir pictures
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*.deb' -p SHA256SUMS
+          sha256sum --ignore-missing -c SHA256SUMS
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ./excalibur_*_amd64.deb xvfb imagemagick x11-apps dbus-x11 > /dev/null
+          xvfb-run -a -s '-screen 0 1600x900x24' dbus-run-session -- bash -c '
+            excalibur > pictures/output.txt 2>&1 & sleep 25
+            import -window root pictures/opened.png
+            pgrep -x excalibur > /dev/null || { cat pictures/output.txt; echo "It is not running"; exit 1; }
+            pkill -x excalibur; sleep 3'
+          find ~/.local ~/.config ~/.excalibur -name launcher.log 2>/dev/null -exec cat {} \; || true
+          sudo apt-get remove -y -qq excalibur-launcher > /dev/null
+          test ! -e /opt/excalibur/excalibur && echo 'Installed, opened and removed.'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: linux
+          path: pictures
+          retention-days: 7
