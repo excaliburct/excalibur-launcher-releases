@@ -1,0 +1,42 @@
+# Brings the finished parts of a release from our server into its draft. Every part is checked twice.
+name: Collect parts
+on:
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: The number of the draft
+        required: true
+permissions:
+  contents: write
+jobs:
+  collect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DRAFT: ${{ inputs.draft }}
+      FROM: http://play.excaliburct.com:7881
+    steps:
+      - name: Fetch, check and add what is missing
+        run: |
+          export R="repos/$GITHUB_REPOSITORY/releases/$DRAFT"
+          list() { gh api --paginate "$R/assets?per_page=100" --jq "$1"; }
+          sums=$(list '.[]|select(.name=="SHA256SUMS")|.id')
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$sums" > SHA256SUMS
+          list '.[]|select(.state!="uploaded")|.id' | while read -r a; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$a"; done
+          list '.[]|.name' > there
+          curl -sSf "$FROM/list" | grep -vxFf there > todo || true
+          echo "To collect: $(wc -l < todo)"
+          one() {
+            n=$1; want=$(awk -v n="$n" '$2==n{print $1}' SHA256SUMS)
+            for try in 1 2 3; do
+              curl -sSf --retry 3 "$FROM/$n" -o "$n" && [ "$(sha256sum < "$n" | cut -c1-64)" = "$want" ] || { sleep 3; continue; }
+              got=$(curl -sS -X POST -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' -T "$n" "https://uploads.github.com/$R/assets?name=$n" | jq -r '"\(.state) \(.digest)"')
+              rm -f "$n"
+              [ "$got" = "uploaded sha256:$want" ] && { echo "ok $n"; return 0; }
+              a=$(gh api --paginate "$R/assets?per_page=100" --jq ".[]|select(.name==\"$n\")|.id"); [ -n "$a" ] && gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$a"
+            done
+            echo "FAILED $n"; return 1
+          }
+          export -f one
+          xargs -a todo -P 5 -I{} bash -c 'one "$1"' _ {}
