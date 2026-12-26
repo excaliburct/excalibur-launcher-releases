@@ -1,0 +1,119 @@
+# A new player on a fresh machine: installs the launcher from the download page, gets what the library offers and starts it.
+name: Try as a player
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  LOOK_KEY: |
+    -----BEGIN PUBLIC KEY-----
+    MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAtPkFccci3gcR+86fXW9N
+    Kmqc9c+y9fsbP/6NsA6kWPSD0E3UB/10FdOyUphd1Su4KAYF/bEWo8TEXMOcaFQY
+    RXCrtV5npsbsvMvjXQiLPd3Px0fJLfw/adMN7MhLQQpNU5VOWLmUo2SDvr33EXJg
+    HN2zJNaosPEVmT47Rk33EhMLHc2EBcp3PKe+X42lzJnsiSvimkMIpq6+Jc1loLxe
+    5pmKXpGUhM2OxskWrJ0rIOwvF9KDP+KYtaPCrZfjkLaf5lyw4FkGhfuu00Bg2eF9
+    juduKfGBUD7+GAOz1SnFpI77jAMvvDPVACa5/eM6dPMkTpbvWdET5zVHR1GrSF4o
+    JvACLN/jreJKrNoWhhzmqwvyA07fIy/Wn6DTTFT+OauA7JUgrIOrxoOP4ldmg+vY
+    x2GSFAzheK7RwCjWdL/eFYlKD7UBxZvCAai0h6GCLUmEeUILJ281qedonnfJ1t39
+    yJufOnxkNbB1LKoG6mc0xzLqzD1GbUvmjCb0Qm59PBVfAgMBAAE=
+    -----END PUBLIC KEY-----
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.3
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          curl.exe -sSfLO https://play.excaliburct.com/download/Excalibur-1.5.0-Setup.exe
+          $p = Start-Process .\Excalibur-1.5.0-Setup.exe -ArgumentList '/S' -PassThru -Wait
+          if ($p.ExitCode) { throw 'Setup failed' }
+          Get-PSDrive -PSProvider FileSystem | ForEach-Object { "$($_.Name): $([int]($_.Free/1e9)) GB free" }
+          @'
+          // Plays the part of a new player with the installed launcher: account, library, download, check, start.
+          // Says only whether it worked. Everything else is locked for the owner before it leaves this machine.
+          import fs from "node:fs"; import { join } from "node:path"; import { pathToFileURL } from "node:url"; import { randomBytes, publicEncrypt, createCipheriv } from "node:crypto"; import { execFileSync, execSync } from "node:child_process";
+          const app = process.argv[2], out = process.argv[3]; fs.mkdirSync(out, { recursive: true });
+          const { answer, events } = await import(pathToFileURL(join(app, "desktop.js")).href);
+          const say = (t) => console.log(new Date().toISOString().slice(11, 19) + " " + t), wait = (s) => new Promise((r) => setTimeout(r, s * 1000)); let code = 0; const notes = [];
+          const name = "Try" + randomBytes(4).toString("hex"), password = randomBytes(12).toString("hex");
+          try {
+            await answer("signup", { name, password }); say("account made");
+            let s; for (let i = 0; i < 30; i++) { s = await answer("state"); if (s.library[0]?.managed && s.library[0].fetch) break; await wait(3); }
+            const g = s.library[0]; if (!g?.managed) throw Error("the library does not offer it"); say(`offered: version ${g.version}, ${(g.fetch / 1e9).toFixed(1)} GB to fetch, ${(g.free / 1e9).toFixed(0)} GB free`);
+            const t = Date.now(); const job = answer("install", { id: g.slug }); let over = false; job.finally(() => (over = true)).catch(() => {}); let last = -1;
+            while (!over) { await wait(5); const { progress: p } = await answer("progress"); const q = p ? Math.floor((10 * p.done) / Math.max(1, p.total)) : last; if (q !== last) say(`${(last = q) * 10}%`); }
+            await job; say(`installed in ${Math.round((Date.now() - t) / 1000)} s`);
+            await answer("verify", { id: g.slug }).then((v) => say(v.message)); s = await answer("state"); say(`installed version ${s.library[0].state.version}`);
+            let open = null; events.on("game", (v) => { open = v; }); await answer("play", { id: g.slug }); say("start was accepted");
+            const began = Date.now(); let ended = 0; for (let i = 0; i < 30; i++) { await wait(5); s = await answer("state"); if (s.notice) notes.push(s.notice); if (!s.running) { ended = Date.now(); break; } if (i === 23) shot(); }
+            say(ended ? `the program ended by itself after ${Math.round((ended - began) / 1000)} s` : "the program was still running after 150 s"); if (ended) code = 3;
+          } catch (e) { say("FAILED: " + e.message.replace(/[A-Za-z]:?[\\/][^ ]+/g, "(path)")); code = 1; }
+          function shot() { try { if (process.platform === "win32") execFileSync("powershell", ["-NoProfile", "-Command", `Add-Type -AssemblyName System.Windows.Forms,System.Drawing;$b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds;$i=New-Object System.Drawing.Bitmap $b.Width,$b.Height;[System.Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size);$i.Save('${join(out, "s.png")}')`]); else execSync(`import -window root ${join(out, "s.png")}`); } catch (e) { notes.push(e.message); } }
+          if (!fs.existsSync(join(out, "s.png"))) shot();
+          const logs = []; const dig = (d, n = 0) => { try { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = join(d, e.name); if (e.isDirectory() && n < 6) dig(p, n + 1); else if (/\.(log|txt|xml|runtime-xml)$/.test(e.name) && fs.statSync(p).size < 2e7 && /Logs|Crash/.test(p)) logs.push({ p, t: fs.readFileSync(p, "utf8").slice(-400000) }); } } catch {} };
+          const h = process.env.LOCALAPPDATA || join(process.env.HOME, ".config"); for (const d of [h, ...(process.env.LOCALAPPDATA ? [] : [join(process.env.HOME, ".local", "share"), process.env.EXCALIBUR_HOME])].filter(Boolean)) for (const e of fs.existsSync(d) ? fs.readdirSync(d) : []) if (!/^(Microsoft|Packages|Temp|Google|Programs|npm)/i.test(e)) dig(join(d, e));
+          const k = randomBytes(32), n = randomBytes(12), c = createCipheriv("aes-256-gcm", k, n), body = Buffer.from(JSON.stringify({ notes, logs, shot: fs.existsSync(join(out, "s.png")) ? fs.readFileSync(join(out, "s.png")).toString("base64") : "" }));
+          fs.writeFileSync(join(out, "locked.bin"), Buffer.concat([publicEncrypt(process.env.LOOK_KEY, k), n, c.update(body), c.final(), c.getAuthTag()])); fs.rmSync(join(out, "s.png"), { force: true }); say(`${logs.length} notes locked for the owner`);
+          try { if (process.platform === "win32") execSync("taskkill /F /FI \"WINDOWTITLE ne x\" /IM *64-Shipping.exe >nul 2>&1 || exit 0"); await answer("delete", { confirm: name, password }); say("account removed"); } catch (e) { say("account left: " + name); }
+          process.exit(code);
+          '@ | Set-Content player.mjs
+          node player.mjs "$env:LOCALAPPDATA\Programs\Excalibur\resources\app" "$pwd\out"
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: windows-locked
+          path: out/locked.bin
+          retention-days: 3
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.3
+      - run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h / /mnt | awk '{print $4,$6}'
+          curl -sSfLO https://play.excaliburct.com/download/excalibur_1.5.0_amd64.deb
+          sudo apt-get update -qq && sudo apt-get install -y -qq ./excalibur_1.5.0_amd64.deb xvfb imagemagick mesa-vulkan-drivers > /dev/null 2>&1
+          cat > player.mjs <<'EOF'
+          // Plays the part of a new player with the installed launcher: account, library, download, check, start.
+          // Says only whether it worked. Everything else is locked for the owner before it leaves this machine.
+          import fs from "node:fs"; import { join } from "node:path"; import { pathToFileURL } from "node:url"; import { randomBytes, publicEncrypt, createCipheriv } from "node:crypto"; import { execFileSync, execSync } from "node:child_process";
+          const app = process.argv[2], out = process.argv[3]; fs.mkdirSync(out, { recursive: true });
+          const { answer, events } = await import(pathToFileURL(join(app, "desktop.js")).href);
+          const say = (t) => console.log(new Date().toISOString().slice(11, 19) + " " + t), wait = (s) => new Promise((r) => setTimeout(r, s * 1000)); let code = 0; const notes = [];
+          const name = "Try" + randomBytes(4).toString("hex"), password = randomBytes(12).toString("hex");
+          try {
+            await answer("signup", { name, password }); say("account made");
+            let s; for (let i = 0; i < 30; i++) { s = await answer("state"); if (s.library[0]?.managed && s.library[0].fetch) break; await wait(3); }
+            const g = s.library[0]; if (!g?.managed) throw Error("the library does not offer it"); say(`offered: version ${g.version}, ${(g.fetch / 1e9).toFixed(1)} GB to fetch, ${(g.free / 1e9).toFixed(0)} GB free`);
+            const t = Date.now(); const job = answer("install", { id: g.slug }); let over = false; job.finally(() => (over = true)).catch(() => {}); let last = -1;
+            while (!over) { await wait(5); const { progress: p } = await answer("progress"); const q = p ? Math.floor((10 * p.done) / Math.max(1, p.total)) : last; if (q !== last) say(`${(last = q) * 10}%`); }
+            await job; say(`installed in ${Math.round((Date.now() - t) / 1000)} s`);
+            await answer("verify", { id: g.slug }).then((v) => say(v.message)); s = await answer("state"); say(`installed version ${s.library[0].state.version}`);
+            let open = null; events.on("game", (v) => { open = v; }); await answer("play", { id: g.slug }); say("start was accepted");
+            const began = Date.now(); let ended = 0; for (let i = 0; i < 30; i++) { await wait(5); s = await answer("state"); if (s.notice) notes.push(s.notice); if (!s.running) { ended = Date.now(); break; } if (i === 23) shot(); }
+            say(ended ? `the program ended by itself after ${Math.round((ended - began) / 1000)} s` : "the program was still running after 150 s"); if (ended) code = 3;
+          } catch (e) { say("FAILED: " + e.message.replace(/[A-Za-z]:?[\\/][^ ]+/g, "(path)")); code = 1; }
+          function shot() { try { if (process.platform === "win32") execFileSync("powershell", ["-NoProfile", "-Command", `Add-Type -AssemblyName System.Windows.Forms,System.Drawing;$b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds;$i=New-Object System.Drawing.Bitmap $b.Width,$b.Height;[System.Drawing.Graphics]::FromImage($i).CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size);$i.Save('${join(out, "s.png")}')`]); else execSync(`import -window root ${join(out, "s.png")}`); } catch (e) { notes.push(e.message); } }
+          if (!fs.existsSync(join(out, "s.png"))) shot();
+          const logs = []; const dig = (d, n = 0) => { try { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = join(d, e.name); if (e.isDirectory() && n < 6) dig(p, n + 1); else if (/\.(log|txt|xml|runtime-xml)$/.test(e.name) && fs.statSync(p).size < 2e7 && /Logs|Crash/.test(p)) logs.push({ p, t: fs.readFileSync(p, "utf8").slice(-400000) }); } } catch {} };
+          const h = process.env.LOCALAPPDATA || join(process.env.HOME, ".config"); for (const d of [h, ...(process.env.LOCALAPPDATA ? [] : [join(process.env.HOME, ".local", "share"), process.env.EXCALIBUR_HOME])].filter(Boolean)) for (const e of fs.existsSync(d) ? fs.readdirSync(d) : []) if (!/^(Microsoft|Packages|Temp|Google|Programs|npm)/i.test(e)) dig(join(d, e));
+          const k = randomBytes(32), n = randomBytes(12), c = createCipheriv("aes-256-gcm", k, n), body = Buffer.from(JSON.stringify({ notes, logs, shot: fs.existsSync(join(out, "s.png")) ? fs.readFileSync(join(out, "s.png")).toString("base64") : "" }));
+          fs.writeFileSync(join(out, "locked.bin"), Buffer.concat([publicEncrypt(process.env.LOOK_KEY, k), n, c.update(body), c.final(), c.getAuthTag()])); fs.rmSync(join(out, "s.png"), { force: true }); say(`${logs.length} notes locked for the owner`);
+          try { if (process.platform === "win32") execSync("taskkill /F /FI \"WINDOWTITLE ne x\" /IM *64-Shipping.exe >nul 2>&1 || exit 0"); await answer("delete", { confirm: name, password }); say("account removed"); } catch (e) { say("account left: " + name); }
+          process.exit(code);
+          EOF
+          xvfb-run -a -s '-screen 0 1280x720x24' node player.mjs /opt/excalibur/resources/app "$PWD/out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: linux-locked
+          path: out/locked.bin
+          retention-days: 3
