@@ -1,0 +1,42 @@
+# Small updates on real machines, with random data and the code of an installed launcher.
+name: Try small updates
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The launcher release to take the code from
+        required: true
+permissions:
+  contents: read
+env:
+  GH_TOKEN: ${{ github.token }}
+  TAG: ${{ inputs.tag }}
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.3
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh release download $env:TAG -R $env:GITHUB_REPOSITORY -p '*-Setup.exe'
+          gh release download v0.0.1-2 -R $env:GITHUB_REPOSITORY -p plan.json -p try-small.mjs
+          $p = Start-Process (Get-ChildItem *-Setup.exe).FullName -ArgumentList '/S' -PassThru -Wait
+          if ($p.ExitCode) { throw 'Setup failed' }
+          node try-small.mjs "$env:LOCALAPPDATA\Programs\Excalibur\resources\app" "$pwd\work"
+          exit $LASTEXITCODE
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.3
+      - run: |
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*.deb'
+          gh release download v0.0.1-2 -R "$GITHUB_REPOSITORY" -p plan.json -p try-small.mjs
+          sudo apt-get update -qq && sudo apt-get install -y -qq ./excalibur_*_amd64.deb > /dev/null
+          node try-small.mjs /opt/excalibur/resources/app "$PWD/work"
